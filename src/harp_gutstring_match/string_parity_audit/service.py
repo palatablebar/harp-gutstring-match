@@ -6,7 +6,7 @@ import json
 import math
 import time
 import tracemalloc
-from typing import Sequence
+from typing import Any, Sequence
 
 from harp_gutstring_match.harp_ckpt_ledger import HarpCheckpointLedger, PayloadConflictError
 from harp_gutstring_match.octave_shard_sum import OctaveShardReducer
@@ -21,7 +21,6 @@ from harp_gutstring_match.tension_pitch_norm import TensionPitchNormalizer
 from harp_gutstring_match.timbre_rank_step import RankingWeights, TimbreRankOptimizer
 
 from .contracts import BenchMetrics, FaultReplayReport, ModeRunSummary, ParityAuditReport
-
 
 def build_sample_query(cutoff_ts: float = 1_700_000_500.0) -> AcousticQuery:
     """Build a representative concert-harp acoustic matching query."""
@@ -68,8 +67,13 @@ class StringParityAuditor:
         chunks: Sequence[Sequence[GutStringRecord]],
         query: AcousticQuery,
         initial_weights: RankingWeights,
+        versioned_normalizer: Any | None = None,
     ) -> ModeRunSummary:
-        slicer, normalizer = StringPoolSlicer(), TensionPitchNormalizer()
+        slicer = StringPoolSlicer()
+        if versioned_normalizer is None:
+            normalizer = TensionPitchNormalizer()
+        else:
+            normalizer = versioned_normalizer
         reducer = OctaveShardReducer(top_k=self._top_k)
         optimizer = TimbreRankOptimizer(initial_weights=initial_weights)
         w_tuple = optimizer.weights.as_tuple()
@@ -77,7 +81,10 @@ class StringParityAuditor:
             sliced = slicer.slice_pool(f"{mode_name}-c{idx}", chunk, query)
             if not sliced.valid_records:
                 continue
-            feats = normalizer.normalize_batch(sliced.valid_records, query)
+            if versioned_normalizer is None:
+                feats = normalizer.normalize_batch(sliced.valid_records, query)
+            else:
+                feats = normalizer.normalize_batch(sliced.valid_records, query)
             reducer.ingest_scored_batch(f"{mode_name}-c{idx}", 0, feats, w_tuple)
             optimizer.accumulate_micro_batch(0, feats)
         step_res = optimizer.step(0, next_epoch_id=1)
@@ -98,12 +105,39 @@ class StringParityAuditor:
         micro_batch_size: int = 3,
     ) -> ParityAuditReport:
         """Compare single, micro, full, shuffled, sharded, and padded execution modes."""
+        return self.run_six_mode_parity_with_rule(
+            rule=None, records=records, query=query, micro_batch_size=micro_batch_size
+        )
+
+    def run_six_mode_parity_with_rule(
+        self,
+        rule: str | None,
+        records: Sequence[GutStringRecord] | None = None,
+        query: AcousticQuery | None = None,
+        micro_batch_size: int = 3,
+    ) -> ParityAuditReport:
+        """Run the six-mode audit pinned to one decay-rule version (None == legacy v1)."""
         catalog = list(records) if records is not None else build_sample_catalog(count=15)
         target_q = query or build_sample_query()
         views = StringPoolSlicer().build_execution_views(catalog, micro_batch_size=micro_batch_size)
         base_w = RankingWeights()
+
+        versioned_normalizer = None
+        if rule is not None:
+            from harp_gutstring_match.decay_rule_registry import (
+                SUPPORTED_DECAY_RULES,
+                UnknownDecayRuleError,
+                VersionedDecayNormalizer,
+            )
+
+            if rule not in SUPPORTED_DECAY_RULES:
+                raise UnknownDecayRuleError(f"Unsupported decay rule {rule!r}")
+            versioned_normalizer = VersionedDecayNormalizer(rule=rule)
+
         summaries = [
-            self._run_partitioned_mode(name, views[name], target_q, base_w)
+            self._run_partitioned_mode(
+                name, views[name], target_q, base_w, versioned_normalizer
+            )
             for name in ("single", "micro", "full", "shuffled", "sharded", "padded")
         ]
         ref = next(m for m in summaries if m.mode_name == "full")
@@ -259,3 +293,92 @@ class StringParityAuditor:
             processed, len(latencies_ms), elapsed, processed / elapsed,
             latencies_ms[max(0, p95_idx)], peak_bytes / 1024.0,
         )
+
+    def run_dual_rule_benchmark(
+        self, items: int = 600, batches: int = 12
+    ) -> dict[str, Any]:
+        """Benchmark legacy v1 and pilot v2 lanes under identical full-load traffic.
+
+        Each lane processes the same number of items and batches; the returned report
+        keeps both lanes' metrics plus elapsed/peak-memory ratios against the v1
+        baseline so the cutover gate can reject a resource regression.
+        """
+        from harp_gutstring_match.decay_rule_registry import (
+            DECAY_RULE_V1,
+            DECAY_RULE_V2,
+            VersionedDecayNormalizer,
+        )
+
+        results: dict[str, Any] = {}
+        for rule in (DECAY_RULE_V1, DECAY_RULE_V2):
+            total_items = max(1, items)
+            num_batches = max(1, min(batches, total_items))
+            per_batch = max(1, total_items // num_batches)
+            query, slicer = build_sample_query(), StringPoolSlicer()
+            normalizer: Any = VersionedDecayNormalizer(rule=rule)
+            optimizer = TimbreRankOptimizer()
+
+            latencies_ms: list[float] = []
+            processed = 0
+            was_tracing = tracemalloc.is_tracing()
+            if not was_tracing:
+                tracemalloc.start()
+            tracemalloc.reset_peak()
+            start_wall = time.perf_counter()
+
+            for b_idx in range(num_batches):
+                b_size = (
+                    total_items - processed if b_idx == num_batches - 1 else per_batch
+                )
+                if b_size <= 0:
+                    break
+                t0 = time.perf_counter()
+                sliced = slicer.slice_pool(
+                    f"bench-{rule}-{b_idx}",
+                    build_sample_catalog(b_size, start_seq=processed + 1),
+                    query,
+                )
+                feats = normalizer.normalize_batch(sliced.valid_records, query)
+                OctaveShardReducer(top_k=self._top_k).ingest_scored_batch(
+                    f"bench-{rule}-{b_idx}", b_idx, feats, optimizer.weights.as_tuple()
+                )
+                optimizer.accumulate_micro_batch(b_idx, feats)
+                optimizer.step(b_idx, next_epoch_id=b_idx + 1)
+                latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                processed += len(feats)
+
+            elapsed = max(1e-6, time.perf_counter() - start_wall)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            if not was_tracing:
+                tracemalloc.stop()
+            latencies_ms.sort()
+            p95_idx = min(
+                len(latencies_ms) - 1, int(math.ceil(0.95 * len(latencies_ms))) - 1
+            )
+            metrics = BenchMetrics(
+                processed,
+                len(latencies_ms),
+                elapsed,
+                processed / elapsed,
+                latencies_ms[max(0, p95_idx)],
+                peak_bytes / 1024.0,
+            ).to_dict()
+            results[rule] = metrics
+
+        v1, v2 = results[DECAY_RULE_V1], results[DECAY_RULE_V2]
+        # Mirror VersionSwitchGate's auditable 10% measurement-noise headroom.
+        budget_ratio = 1.10
+        results["comparison"] = {
+            "elapsed_ratio_v2_over_v1": round(
+                v2["elapsed_seconds"] / v1["elapsed_seconds"], 6
+            ),
+            "peak_memory_ratio_v2_over_v1": round(
+                v2["peak_memory_kib"] / v1["peak_memory_kib"], 6
+            ),
+            "budget_ratio": budget_ratio,
+            "within_baseline_budget": (
+                v2["elapsed_seconds"] <= v1["elapsed_seconds"] * budget_ratio
+                and v2["peak_memory_kib"] <= v1["peak_memory_kib"] * budget_ratio
+            ),
+        }
+        return results

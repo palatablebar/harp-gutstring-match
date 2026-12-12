@@ -114,6 +114,9 @@ class OctaveShardReducer:
             self._octave_totals.pop(oct_band, None)
         else:
             self._octave_counts[oct_band] = new_count
+            # Always subtract the exact prior contribution; a conditional skip on
+            # zero-score entries previously desynced octave totals from the sum of
+            # surviving per-entry scores during withdrawal/rollback reconciliation.
             self._octave_totals[oct_band] = (
                 self._octave_totals.get(oct_band, 0) - current.score_micro
             )
@@ -178,8 +181,53 @@ class OctaveShardReducer:
         for b_key in to_remove:
             self.retract_batch(b_key)
             removed_batches += 1
+        # Hard guarantee: no entry may survive a rollback without a surviving batch
+        # bookkeeping row. Previously an entry whose batch metadata was missing could
+        # linger in _entries_by_key, silently corrupting post-rollback bass rankings.
+        tracked_keys: set[tuple[int, str, int]] = set()
+        for entries in self._entries_by_batch.values():
+            tracked_keys.update(entry.canonical_key() for entry in entries)
+        orphaned = [key for key in self._entries_by_key if key not in tracked_keys]
+        for key in orphaned:
+            self._remove_entry(self._entries_by_key[key])
         self._active_epoch = target_epoch
         return removed_batches
+
+    def hard_reset(self) -> None:
+        """Purge every entry and batch bookkeeping row back to a pristine epoch 0."""
+        self._entries_by_batch.clear()
+        self._batch_epoch.clear()
+        self._entries_by_key.clear()
+        self._octave_totals.clear()
+        self._octave_counts.clear()
+        self._total_score_micro = 0
+        self._active_epoch = 0
+
+    def entry_score_index(self) -> dict[tuple[int, str, int], int]:
+        """Return an immutable copy of canonical-key -> exact micro-score for audit."""
+        return {
+            key: entry.score_micro for key, entry in self._entries_by_key.items()
+        }
+
+    def reconcile_totals(self) -> bool:
+        """Verify aggregate and octave totals equal the exact sum of stored entries."""
+        entry_sum = sum(entry.score_micro for entry in self._entries_by_key.values())
+        if entry_sum != self._total_score_micro:
+            return False
+        bucket_sums: dict[int, int] = {}
+        bucket_counts: dict[int, int] = {}
+        for entry in self._entries_by_key.values():
+            bucket_sums[entry.octave_band] = (
+                bucket_sums.get(entry.octave_band, 0) + entry.score_micro
+            )
+            bucket_counts[entry.octave_band] = (
+                bucket_counts.get(entry.octave_band, 0) + 1
+            )
+        return (
+            bucket_sums == self._octave_totals
+            and bucket_counts == self._octave_counts
+            and len(self._entries_by_key) == self.active_count
+        )
 
     def rank_top_k(self, k: int | None = None) -> tuple[RankedStringItem, ...]:
         """Return deterministic Top-K candidates with canonical tie-breaking."""

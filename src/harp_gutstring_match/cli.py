@@ -15,6 +15,8 @@ from .string_parity_audit import (
     build_sample_catalog,
     build_sample_query,
 )
+from .versioned_pipeline import VersionedHarpPipeline
+from .decay_rule_registry import DECAY_RULE_V2
 
 
 def run_demo_payload(db_path: str = ":memory:") -> dict[str, Any]:
@@ -47,6 +49,29 @@ def run_bench_payload(items: int = 600, batches: int = 12) -> dict[str, Any]:
     return {"command": "bench", **metrics.to_dict()}
 
 
+def run_dual_bench_payload(items: int = 600, batches: int = 12) -> dict[str, Any]:
+    """Benchmark v1 and v2 decay lanes side by side under identical full load."""
+    auditor = StringParityAuditor()
+    return {
+        "command": "dual-bench",
+        **auditor.run_dual_rule_benchmark(items=items, batches=batches),
+    }
+
+
+def run_cutover_payload(items: int = 600, batches: int = 12) -> dict[str, Any]:
+    """Run all hard gates and emit the evidence-based v1->v2 cutover decision."""
+    pipeline = VersionedHarpPipeline()
+    try:
+        decision = pipeline.evaluate_cutover(
+            candidate_rule=DECAY_RULE_V2,
+            bench_items=items,
+            bench_batches=batches,
+        )
+        return {"command": "cutover-check", **decision}
+    finally:
+        pipeline.close()
+
+
 def run_fault_replay_payload() -> dict[str, Any]:
     """Run six-mode parity, rollback, withdrawal, and quarantine verification."""
     auditor = StringParityAuditor()
@@ -72,6 +97,20 @@ def build_parser() -> argparse.ArgumentParser:
     bench_cmd = sub.add_parser("bench", help="Run tracemalloc streaming benchmark")
     bench_cmd.add_argument("--items", type=int, default=600, help="Total candidate items")
     bench_cmd.add_argument("--batches", type=int, default=12, help="Number of micro-batches")
+
+    dual_cmd = sub.add_parser(
+        "dual-bench",
+        help="Benchmark legacy v1 and pilot v2 decay lanes under identical load",
+    )
+    dual_cmd.add_argument("--items", type=int, default=600, help="Total candidate items per lane")
+    dual_cmd.add_argument("--batches", type=int, default=12, help="Number of micro-batches per lane")
+
+    cutover_cmd = sub.add_parser(
+        "cutover-check",
+        help="Run parity, rollback reconciliation, and performance cutover gates",
+    )
+    cutover_cmd.add_argument("--items", type=int, default=600, help="Benchmark items per lane")
+    cutover_cmd.add_argument("--batches", type=int, default=12, help="Benchmark batches per lane")
 
     sub.add_parser(
         "fault-replay",
@@ -104,6 +143,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
 
+    if args.command == "dual-bench":
+        payload = run_dual_bench_payload(items=args.items, batches=args.batches)
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "cutover-check":
+        payload = run_cutover_payload(items=args.items, batches=args.batches)
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0 if payload.get("can_cut_over") else 2
+
     if args.command == "fault-replay":
         payload = run_fault_replay_payload()
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -111,13 +160,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "serve":
         pipeline = HarpMatchPipeline(db_path=args.db)
-        server = create_http_server(args.host, args.port, pipeline)
+        versioned = VersionedHarpPipeline()
+        server = create_http_server(
+            args.host, args.port, pipeline, versioned_pipeline=versioned
+        )
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             return 0
         finally:
             server.server_close()
+            versioned.close()
             pipeline.close()
         return 0
 

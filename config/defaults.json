@@ -4,6 +4,15 @@
     "host": "0.0.0.0",
     "port": 8000
   },
+  "decay_rules": {
+    "default_rule": "decay_linear_v1",
+    "enabled_rules": ["decay_linear_v1", "decay_log_v2"],
+    "cutover_gate": {
+      "max_elapsed_ratio": 1.10,
+      "max_peak_memory_ratio": 1.10,
+      "require_zero_open_v1_batches": true
+    }
+  },
   "intake": {
     "num_shards": 4,
     "min_gauge_mm": 0.45,

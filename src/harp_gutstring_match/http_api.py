@@ -17,6 +17,13 @@ from .harp_ckpt_ledger import (
 from .pipeline import HarpMatchPipeline
 from .string_pool_slice import AcousticQuery, GutStringRecord
 from .timbre_rank_step import StaleEpochError
+from .versioned_pipeline import VersionedHarpPipeline
+from .decay_rule_registry import (
+    DECAY_RULE_V1,
+    DECAY_RULE_V2,
+    SUPPORTED_DECAY_RULES,
+    UnknownDecayRuleError,
+)
 
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "description": "Service liveness and active epoch"},
@@ -41,14 +48,58 @@ API_ROUTES: tuple[dict[str, str], ...] = (
         "path": "/api/v1/strings/parity",
         "description": "Run six-mode batch and permutation parity verification",
     },
+    {
+        "method": "POST",
+        "path": "/api/v2/strings/recommend",
+        "description": "Version-pinned recommendation routed to one decay-rule lane",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v2/strings/lane",
+        "description": "Inspect a versioned lane snapshot, weights, and reconciliation",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v2/strings/rollback",
+        "description": "Roll back one versioned lane without touching the other lane",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v2/strings/parity",
+        "description": "Six-mode parity audit pinned to one decay-rule version",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v2/strings/cutover-check",
+        "description": "Run all hard gates and return the evidence-based cutover decision",
+    },
 )
 
 
 class HarpApiDispatcher:
     """Socket-free JSON request dispatcher backing the threaded HTTP server."""
 
-    def __init__(self, pipeline: HarpMatchPipeline) -> None:
+    def __init__(
+        self,
+        pipeline: HarpMatchPipeline,
+        versioned_pipeline: VersionedHarpPipeline | None = None,
+    ) -> None:
         self._pipeline = pipeline
+        self._versioned = versioned_pipeline
+
+    @staticmethod
+    def _parse_rule(raw_rule: Any) -> str:
+        rule = str(raw_rule or DECAY_RULE_V1)
+        if rule not in SUPPORTED_DECAY_RULES:
+            raise UnknownDecayRuleError(
+                f"Unknown decay_rule {rule!r}; supported: {list(SUPPORTED_DECAY_RULES)}"
+            )
+        return rule
+
+    def _require_versioned(self) -> VersionedHarpPipeline:
+        if self._versioned is None:
+            raise LedgerError("Versioned dual-lane pipeline is not enabled")
+        return self._versioned
 
     def dispatch(
         self,
@@ -127,6 +178,76 @@ class HarpApiDispatcher:
                 )
                 return int(HTTPStatus.OK), report
 
+            if verb == "POST" and path == "/api/v2/strings/recommend":
+                versioned = self._require_versioned()
+                batch_key = str(body.get("batch_key", "")).strip()
+                if not batch_key:
+                    return int(HTTPStatus.BAD_REQUEST), {"error": "batch_key is required"}
+                if "query" not in body or "records" not in body:
+                    return (
+                        int(HTTPStatus.BAD_REQUEST),
+                        {"error": "Both query and records fields are required"},
+                    )
+                rule = self._parse_rule(body.get("decay_rule", DECAY_RULE_V1))
+                query = AcousticQuery.from_dict(body["query"])
+                records = [GutStringRecord.from_dict(item) for item in body["records"]]
+                result = versioned.recommend_versioned_batch(
+                    batch_key=batch_key,
+                    records=records,
+                    query=query,
+                    decay_rule=rule,
+                    expected_epoch=(
+                        int(body["expected_epoch"])
+                        if body.get("expected_epoch") is not None
+                        else None
+                    ),
+                    apply_weight_step=bool(body.get("apply_weight_step", True)),
+                    top_k=int(body["top_k"]) if body.get("top_k") is not None else None,
+                )
+                return int(HTTPStatus.OK), result
+
+            if verb == "GET" and path == "/api/v2/strings/lane":
+                versioned = self._require_versioned()
+                rule = self._parse_rule(body.get("decay_rule", DECAY_RULE_V1))
+                return int(HTTPStatus.OK), versioned.lane_snapshot(rule)
+
+            if verb == "POST" and path == "/api/v2/strings/rollback":
+                versioned = self._require_versioned()
+                if "target_epoch" not in body:
+                    return int(HTTPStatus.BAD_REQUEST), {"error": "target_epoch is required"}
+                rule = self._parse_rule(body.get("decay_rule", DECAY_RULE_V1))
+                result = versioned.rollback_lane(rule, int(body["target_epoch"]))
+                return int(HTTPStatus.OK), result
+
+            if verb == "POST" and path == "/api/v2/strings/parity":
+                versioned = self._require_versioned()
+                rule = self._parse_rule(body.get("decay_rule", DECAY_RULE_V2))
+                records_raw = body.get("records")
+                query_raw = body.get("query")
+                records = (
+                    [GutStringRecord.from_dict(item) for item in records_raw]
+                    if records_raw is not None
+                    else None
+                )
+                query = AcousticQuery.from_dict(query_raw) if query_raw is not None else None
+                report = versioned.run_versioned_parity(
+                    rule,
+                    records=records,
+                    query=query,
+                    micro_batch_size=int(body.get("micro_batch_size", 3)),
+                )
+                return int(HTTPStatus.OK), report
+
+            if verb == "POST" and path == "/api/v2/strings/cutover-check":
+                versioned = self._require_versioned()
+                rule = self._parse_rule(body.get("decay_rule", DECAY_RULE_V2))
+                decision = versioned.evaluate_cutover(
+                    candidate_rule=rule,
+                    bench_items=int(body.get("bench_items", 600)),
+                    bench_batches=int(body.get("bench_batches", 12)),
+                )
+                return int(HTTPStatus.OK), decision
+
             return int(HTTPStatus.NOT_FOUND), {"error": f"Unknown route {verb} {path}"}
 
         except (EpochConflictError, PayloadConflictError, StaleEpochError) as exc:
@@ -139,9 +260,10 @@ def create_http_server(
     host: str,
     port: int,
     pipeline: HarpMatchPipeline,
+    versioned_pipeline: VersionedHarpPipeline | None = None,
 ) -> ThreadingHTTPServer:
     """Build a ThreadingHTTPServer backed by HarpApiDispatcher."""
-    dispatcher = HarpApiDispatcher(pipeline)
+    dispatcher = HarpApiDispatcher(pipeline, versioned_pipeline=versioned_pipeline)
 
     class _HarpRequestHandler(BaseHTTPRequestHandler):
         def _send_json(self, status_code: int, body: dict[str, Any]) -> None:

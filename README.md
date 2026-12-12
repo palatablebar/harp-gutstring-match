@@ -18,21 +18,46 @@ Run the built-in CLI workflows directly with Python 3.11:
 ```bash
 PYTHONPATH=src python3 -m harp_gutstring_match demo
 PYTHONPATH=src python3 -m harp_gutstring_match bench --items 600 --batches 12
+PYTHONPATH=src python3 -m harp_gutstring_match dual-bench --items 600 --batches 12
+PYTHONPATH=src python3 -m harp_gutstring_match cutover-check
 PYTHONPATH=src python3 -m harp_gutstring_match fault-replay
 PYTHONPATH=src python3 -m harp_gutstring_match serve --host 127.0.0.1 --port 8000
 ```
 
+## Versioned Decay Rules and Safe Cutover
+
+Two harmonic-decay rule versions coexist behind `decay_rule_registry`:
+
+- `decay_linear_v1`: legacy identity projection (default, fully backward compatible).
+- `decay_log_v2`: pilot natural-log projection for long-tail sustain compression.
+
+`VersionedHarpPipeline` runs each rule on an isolated lane with its own slicer,
+normalizer, reducer, optimizer, risk gate, WAL ledger, and epoch sequence. A
+batch key is pinned to exactly one rule for its whole lifetime, so a ranking
+board can never silently mix two versions while new and old lots are processed
+concurrently. A cutover is allowed only when all hard gates pass:
+
+1. per-version six-mode parity is bit-identical (including shuffled and out-of-humidity inputs);
+2. rollback returns a board exactly matching the pre-cutover snapshot (`reconcile_totals()`);
+3. dual-lane full-load elapsed and peak memory stay within the configured budget (default 1.10x);
+4. no v1 batch remains open, so already-stocked bass strings are not forced into re-stringing.
+
+Run `cutover-check` for the evidence-based decision (exits non-zero while blocked)
+or `POST /api/v2/strings/cutover-check` over HTTP.
+
+
 ## Domain Architecture & Modules
 
-The codebase is partitioned into seven isolated subpackages under `src/harp_gutstring_match/`:
+The codebase is partitioned into eight isolated subpackages under `src/harp_gutstring_match/`:
 
 - `string_pool_slice`: Candidate intake, causal timestamp cutoff, padding/discontinued mask stripping, non-finite sentinel rejection, and deterministic `(octave_band, string_sku, req_seq)` shard routing.
 - `tension_pitch_norm`: Median-centered offset-invariant standardization for working tension and harmonic decay, with zero-variance and empty-octave safe guards.
-- `octave_shard_sum`: Fixed-point integer (`10^12` micro-score units) associative score reduction, canonical tie-breaking Top-K recommendation ranking, and exact late-set retraction.
+- `octave_shard_sum`: Fixed-point integer (`10^12` micro-score units) associative score reduction, canonical tie-breaking Top-K recommendation ranking, exact late-set retraction, and rollback reconciliation invariants.
 - `timbre_rank_step`: Listwise normalized ranking-weight micro-batch gradient accumulator with norm clipping, step-decay schedule, epoch fencing, and rollback staged-buffer purge.
 - `snap_risk_gate`: High-humidity break-risk drift monitor, overflow/underflow-safe shard risk weighting, brittle-lot quarantine, and acoustic-policy epoch fencing.
 - `harp_ckpt_ledger`: SQLite WAL persistence ledger (`harp_epochs`, `string_rank_receipts`, `withdrawn_sets`) with `BEGIN IMMEDIATE` optimistic epoch locks, idempotent replay/conflict detection, late withdrawal, and version rollback.
-- `string_parity_audit`: Six-mode parity auditor (`single`, `micro`, `full`, `shuffled`, `sharded`, `padded`), rollback/withdrawal fault-replay harness, and `tracemalloc` benchmark runner.
+- `string_parity_audit`: Six-mode parity auditor (`single`, `micro`, `full`, `shuffled`, `sharded`, `padded`), per-rule parity, rollback/withdrawal fault-replay harness, and single/dual-lane `tracemalloc` benchmark runner.
+- `decay_rule_registry`: Versioned v1/v2 decay-rule registry, per-batch version routing, exact lane reconciliation, and the evidence-based cutover gate (`versioned_pipeline.py` wires one isolated lane per rule).
 
 ## HTTP API & Configuration
 
@@ -46,6 +71,9 @@ Exposed HTTP endpoints:
 - `GET /api/v1/strings/state`: Inspect active epoch, ranking weights, Top-K snapshot, quarantined lots, and receipt totals.
 - `POST /api/v1/strings/rollback`: Atomically roll back to a target epoch and fence downstream modules.
 - `POST /api/v1/strings/parity`: Execute six-mode ranking parity verification.
+
+Versioned dual-lane endpoints are exposed under `/api/v2/strings/`:
+`recommend`, `lane`, `rollback`, `parity`, and `cutover-check`.
 
 See `docs/DESIGN.md` and `docs/SPEC.md` for architecture contracts and Phase-2 extension hooks (multi-instrument soundboard impedance curves, cross-workshop replica shipping, and seasonal humidity curves).
 
